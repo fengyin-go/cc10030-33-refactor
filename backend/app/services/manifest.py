@@ -5,8 +5,8 @@ from typing import Any
 
 from app.services.base import BaseModuleService
 from app.services.cross_module import (
-    all_cargo_loaded_for_voyage,
     duplicate_manifest_check,
+    loaded_cargo_basis,
     voyage_exists,
 )
 
@@ -36,7 +36,13 @@ class ManifestService(BaseModuleService):
 
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
         # 幂等校验：重复签认同一舱单不重复更新
         if action == "签发舱单":
             entry = self.get_entry(entry_id)
@@ -50,9 +56,37 @@ class ManifestService(BaseModuleService):
                             return entry, "舱单已签发，无需重复操作"
                         return None, f"签发失败：{msg}"
 
-                # 校验货物是否全部装载
+                # 统一从「已装载货物依据」取判断：依据在本次动作开始时抓取一次，
+                # 之后即使有货票补报卸货，重读依据也不会改变这次签发的内容。
                 if voyage_id:
-                    has_loaded, loaded_cargo = all_cargo_loaded_for_voyage(voyage_id)
-                    if not has_loaded:
+                    basis = loaded_cargo_basis(voyage_id)
+                    context = dict(context or {})
+                    context["loaded_basis"] = basis
+                    if not basis.has_loaded:
                         return None, f"签发失败：航次 {voyage_id} 没有已装载货物"
-        return super().run_action(entry_id, action)
+
+        result, msg = super().run_action(entry_id, action, context=context)
+        if result is not None and action == "签发舱单":
+            basis = (context or {}).get("loaded_basis")
+            if basis is not None:
+                # 把本次签发所依据的整份快照与纳入货票编号落到舱单上，
+                # 供经办人核对“该票是否确实被这份签发纳入”。
+                result["已装载货物依据"] = basis.as_dict()
+                result["纳入货票编号"] = ",".join(str(cid) for cid in basis.cargo_ids)
+                result["受理编号"] = f"MANI-SIGN-{result.get('id', '')}"
+        if result is not None and action == "退回修正":
+            # 退回即拒签：撤掉上一次的签发快照，失败回执不能继续当作生效凭据。
+            for field in ("已装载货物依据", "纳入货票编号", "受理编号"):
+                result.pop(field, None)
+        return result, msg
+
+    def detail_view(self, entry: dict[str, Any]) -> dict[str, Any]:
+        # 已签发的舱单以此快照为准展示纳入的货票，不随之后卸货而变化。
+        view = dict(entry)
+        basis = entry.get("已装载货物依据")
+        if isinstance(basis, dict):
+            view["纳入货票"] = basis.get("bills", [])
+            view["纳入件数"] = basis.get("piece_total")
+            view["纳入吨位"] = basis.get("tonnage_total")
+            view["依据抓取时间"] = basis.get("captured_at")
+        return view

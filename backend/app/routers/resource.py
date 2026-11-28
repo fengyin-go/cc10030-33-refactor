@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
+from app.store import store
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -79,20 +80,29 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
     entry = service.get_entry(entry_id)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
-    return entry
+    return service.detail_view(entry)
 
 
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
     entry, missing = service.create_entry(payload.values)
-    if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
+    if entry is None:
+        # 领域服务可能返回缺字段列表，也可能直接返回一句失败原因。
+        if isinstance(missing, str):
+            message = missing
+        else:
+            message = f"缺少必填字段：{'、'.join(missing)}"
+        return ActionResult(ok=False, message=message)
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    # 一次动作里的判定与落库在同一把仓库锁内完成：签发与卸货回执即使
+    # 从不同请求并发到达，也不会各自读到一半的依据。
+    with store.lock:
+        entry, message = service.run_action(
+            entry_id, payload.action.strip(), context=payload.merged_context())
     return ActionResult(ok=entry is not None, message=message, entry=entry)

@@ -6,8 +6,10 @@ from typing import Any
 from app.services.base import BaseModuleService
 from app.services.cross_module import (
     charter_active_for_vessel,
+    loaded_cargo_basis,
     route_confirmed,
     vessel_confirmed,
+    voyage_complete_triggers_manifest,
 )
 
 
@@ -46,13 +48,26 @@ class VoyageService(BaseModuleService):
 
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        # 标记完成时触发舱单待签发
-        result, msg = super().run_action(entry_id, action)
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        *,
+        context: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        # 标记完成时触发舱单待签发；已装载判断只在本动作开始时取一次，
+        # 状态更新与提示都基于同一份依据，避免同一次动作出现两种结论。
+        if action == "标记完成":
+            voyage_id = (self.get_entry(entry_id) or {}).get("id", entry_id)
+            basis = loaded_cargo_basis(voyage_id)
+            context = dict(context or {})
+            context["loaded_basis"] = basis
+
+        result, msg = super().run_action(entry_id, action, context=context)
         if result is not None and action == "标记完成":
-            from app.services.cross_module import voyage_complete_triggers_manifest
-            from app.store import store
-            voyage = store.find("voyage", entry_id)
-            if voyage and voyage_complete_triggers_manifest(entry_id):
-                msg = f"航次已完成，请关注舱单编制"
+            basis = (context or {}).get("loaded_basis")
+            if voyage_complete_triggers_manifest(entry_id, basis):
+                msg = "航次已完成，请关注舱单编制"
+            if basis is not None:
+                result["完成时已装载货票"] = ",".join(str(cid) for cid in basis.cargo_ids)
         return result, msg

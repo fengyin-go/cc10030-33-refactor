@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from app.seed import SEED_ROWS
@@ -14,12 +15,20 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 辅助台账：不参与“业务模块”统计，只承载跨模块核对单等派生记录。
+        self._aux_tables: dict[str, list[dict[str, Any]]] = {}
+        # 同一动作的跨模块判断需要原子化，避免并发补报卸货把依据读成两半。
+        self.lock = threading.RLock()
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
 
     def rows(self, module: str) -> list[dict[str, Any]]:
         return self._tables.setdefault(module, [])
+
+    def aux_rows(self, module: str) -> list[dict[str, Any]]:
+        """辅助台账读写：不进业务模块列表，也不计入运营概览。"""
+        return self._aux_tables.setdefault(module, [])
 
     def find(self, module: str, entry_id: int) -> dict[str, Any] | None:
         for row in self.rows(module):
